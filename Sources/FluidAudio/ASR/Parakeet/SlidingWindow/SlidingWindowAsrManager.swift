@@ -32,6 +32,7 @@ public actor SlidingWindowAsrManager {
     private var sampleBuffer: [Float] = []
     private var bufferStartIndex: Int = 0  // absolute index of sampleBuffer[0]
     private var nextWindowCenterStart: Int = 0  // absolute index where next chunk (center) begins
+    private var nextHypothesisWindowStart: Int = 0  // absolute index where next hypothesis chunk begins
 
     // Two-tier transcription state (like Apple's Speech API)
     public private(set) var volatileTranscript: String = ""
@@ -252,6 +253,7 @@ public actor SlidingWindowAsrManager {
         sampleBuffer.removeAll(keepingCapacity: false)
         bufferStartIndex = 0
         nextWindowCenterStart = 0
+        nextHypothesisWindowStart = 0
 
         // Reset decoder state for the current audio source
         if let asrManager = asrManager {
@@ -291,9 +293,10 @@ public actor SlidingWindowAsrManager {
         let chunk = config.chunkSamples
         let right = config.rightContextSamples
         let left = config.leftContextSamples
-        let sampleRate = config.asrConfig.sampleRate
 
         var currentAbsEnd = bufferStartIndex + sampleBuffer.count
+
+        // --- Full-chunk processing loop ---
         while currentAbsEnd >= (nextWindowCenterStart + chunk + right) {
             let leftStartAbs = max(0, nextWindowCenterStart - left)
             let rightEndAbs = nextWindowCenterStart + chunk + right
@@ -309,6 +312,9 @@ public actor SlidingWindowAsrManager {
             // Advance by chunk size
             nextWindowCenterStart += chunk
 
+            // Sync hypothesis start past the committed full-chunk region
+            nextHypothesisWindowStart = max(nextHypothesisWindowStart, nextWindowCenterStart)
+
             // Trim buffer to keep only what's needed for left context
             let trimToAbs = max(0, nextWindowCenterStart - left)
             let dropCount = max(0, trimToAbs - bufferStartIndex)
@@ -318,6 +324,31 @@ public actor SlidingWindowAsrManager {
             }
 
             currentAbsEnd = bufferStartIndex + sampleBuffer.count
+        }
+
+        // --- Hypothesis processing loop (between full-chunk windows) ---
+        let hyp = config.hypothesisChunkSamples
+        guard hyp > 0 && hyp < chunk else { return }
+
+        while currentAbsEnd >= (nextHypothesisWindowStart + hyp) {
+            // Don't process if this region will be covered by an imminent full-chunk window
+            if currentAbsEnd >= (nextWindowCenterStart + chunk + right) {
+                break
+            }
+
+            let leftStartAbs = max(0, nextHypothesisWindowStart - left)
+            // Use whatever right context is available (may be less than configured)
+            let rightEndAbs = min(nextHypothesisWindowStart + hyp + right, currentAbsEnd)
+            let startIdx = max(leftStartAbs - bufferStartIndex, 0)
+            let endIdx = rightEndAbs - bufferStartIndex
+            if startIdx < 0 || endIdx > sampleBuffer.count || startIdx >= endIdx {
+                break
+            }
+
+            let window = Array(sampleBuffer[startIdx..<endIdx])
+            await processHypothesisWindow(window, windowStartSample: leftStartAbs)
+
+            nextHypothesisWindowStart += hyp
         }
     }
 
@@ -465,6 +496,63 @@ public actor SlidingWindowAsrManager {
 
             // Attempt error recovery
             await attemptErrorRecovery(error: streamingError)
+        }
+    }
+
+    /// Process a hypothesis window — a smaller mid-chunk window for early feedback.
+    /// Does NOT mutate accumulated tokens, transcription state, or confirmation logic.
+    private func processHypothesisWindow(
+        _ windowSamples: [Float],
+        windowStartSample: Int
+    ) async {
+        guard let asrManager = asrManager else { return }
+
+        do {
+            let chunkStartTime = Date()
+
+            let (tokens, timestamps, confidences, _) = try await asrManager.transcribeStreamingChunk(
+                windowSamples,
+                source: audioSource,
+                previousTokens: accumulatedTokens,
+                isLastChunk: false
+            )
+
+            let adjustedTimestamps = Self.applyGlobalFrameOffset(
+                to: timestamps,
+                windowStartSample: windowStartSample
+            )
+
+            let processingTime = Date().timeIntervalSince(chunkStartTime)
+
+            let interim = await asrManager.processTranscriptionResult(
+                tokenIds: tokens,
+                timestamps: adjustedTimestamps,
+                confidences: confidences,
+                encoderSequenceLength: 0,
+                audioSamples: windowSamples,
+                processingTime: processingTime
+            )
+
+            guard !tokens.isEmpty else { return }
+
+            logger.debug(
+                "Hypothesis: '\(interim.text)', time: \(String(format: "%.3f", processingTime))s"
+            )
+
+            let update = SlidingWindowTranscriptionUpdate(
+                text: interim.text,
+                isConfirmed: false,
+                confidence: interim.confidence,
+                timestamp: Date(),
+                tokenIds: tokens,
+                tokenTimings: interim.tokenTimings ?? [],
+                isHypothesis: true
+            )
+
+            updateContinuation?.yield(update)
+
+        } catch {
+            logger.debug("Hypothesis window processing failed: \(error.localizedDescription)")
         }
     }
 
@@ -751,6 +839,9 @@ public struct SlidingWindowTranscriptionUpdate: Sendable {
     /// Whether this text is confirmed (high confidence) or volatile (may change)
     public let isConfirmed: Bool
 
+    /// Whether this update is a mid-chunk hypothesis (lower accuracy, will be replaced by full-chunk output)
+    public let isHypothesis: Bool
+
     /// Confidence score (0.0 - 1.0)
     public let confidence: Float
 
@@ -774,7 +865,8 @@ public struct SlidingWindowTranscriptionUpdate: Sendable {
         confidence: Float,
         timestamp: Date,
         tokenIds: [Int] = [],
-        tokenTimings: [TokenTiming] = []
+        tokenTimings: [TokenTiming] = [],
+        isHypothesis: Bool = false
     ) {
         self.text = text
         self.isConfirmed = isConfirmed
@@ -782,5 +874,6 @@ public struct SlidingWindowTranscriptionUpdate: Sendable {
         self.timestamp = timestamp
         self.tokenIds = tokenIds
         self.tokenTimings = tokenTimings
+        self.isHypothesis = isHypothesis
     }
 }
